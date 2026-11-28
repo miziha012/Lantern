@@ -31,3 +31,27 @@ test('默认接收目录及已有自定义目录保留',async()=>{
  const root=await fs.mkdtemp(path.join(os.tmpdir(),'lantern-default-'));
  try{const receive=path.join(root,'Lantern','fileManagement');const a=new Engine(path.join(root,'data'),{downloadDir:receive});assert.equal(a.state.settings.downloadDir,receive);a.state.settings.downloadDir=path.join(root,'Custom');a.save();const b=new Engine(path.join(root,'data'),{downloadDir:receive});assert.equal(b.state.settings.downloadDir,path.join(root,'Custom'));}finally{await fs.rm(root,{recursive:true,force:true});}
 });
+
+test('连接失败时提供带目标地址的具体原因，并支持原地重发与端口同步',async()=>{
+ const root=await fs.mkdtemp(path.join(os.tmpdir(),'lantern-diag-'));
+ const a=new Engine(path.join(root,'a')),b=new Engine(path.join(root,'b'));
+ try{
+  await a.start(0,false);await b.start(0,false);
+  await a.pair({host:'127.0.0.1',port:b.port,fingerprint:b.fingerprint,code:b.code});
+  const peer=a.state.peers[0];
+  // 模拟对方端口变化（指向一个未监听的端口）
+  const realPort=b.port;
+  peer.port=1;
+  const failed=await a.message(peer.id,'这条消息会先失败');
+  assert.equal(failed.status,'失败');
+  assert.match(failed.error,/127\.0\.0\.1:1/);
+  assert.match(failed.error,/连接|拒绝|超时/);
+  assert.equal(a.state.messages.length,1);
+  // 恢复正确端口后原地重发，不应产生重复消息
+  peer.port=realPort;
+  const retried=await a.retryMessage(failed.id);
+  assert.equal(retried.status,'已送达');
+  assert.equal(retried.error,'');
+  assert.equal(a.state.messages.length,1);
+ }finally{await a.close();await b.close();await fs.rm(root,{recursive:true,force:true});}
+});

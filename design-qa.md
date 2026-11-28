@@ -153,3 +153,11 @@ Evidence: qa/settings-general-0.3.12.png and qa/settings-connections-0.3.12.png 
 Build/syntax passed. Settings suite passed with explicit left-inset and final-content-gap checks, plus unchanged form, clipboard and navigation coverage. Packaged release/local-0.3.12/win-unpacked/Lantern.exe verified 28px left inset and 72.6px after the last empty-state content (normal paragraph/group/container spacing), rather than a viewport-sized spacer; current anchor, copying the live code and returning to general scrollTop=0 all pass with no renderer errors. No GitHub publication. No actionable P0/P1/P2 findings.
 
 final result: passed
+
+## Copy and capture annotations 0.3.13
+
+Source of truth: user requested one-click chat copy and screenshot rectangle/text markup, retaining existing capture selection and shared control appearance. Reviewed actual screenshot qa/capture-annotations-0.3.13.png: red rectangle, multiline Chinese/Latin text, selected crop, dimension label and icon toolbar with active state. Icons are official Lucide; 8px controls, blue primary copy and neutral hover match the app. Screenshot previews use original pixels; no decorative asset approximation. No actionable P0/P1/P2 findings.
+
+Initial E2E found text editor losing focus immediately because pointerdown default focus ran after editor.focus(). Fixed with preventDefault on the insertion event; repeated source and packaged tests passed. Both sent and received text copying were verified against actual clipboard text, including keyboard activation. Rectangle creation/undo, multiline text commit, main-process wrong-size rejection, and copied edited bitmap matching the preview byte-for-byte were exercised in real capture windows. Original unannotated screenshot remains pixel-exact at 125% scale. Packaged release/local-0.3.13/win-unpacked/Lantern.exe passed full pairing/chat/files/settings/images/capture E2E with no renderer errors; clipboard positive verification=true. Syntax/build and all 15 backend tests passed. No GitHub publication.
+
+final result: passed

@@ -16,6 +16,9 @@
     "loader": "loader-circle"
   },
   "inline": {
+    "rectangle": "square",
+    "text": "type",
+    "undo": "undo-2",
     "copy": "copy",
     "download": "download",
     "link": "link",

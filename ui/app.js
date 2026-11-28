@@ -8,8 +8,8 @@ const date=n=>new Date(n).toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',
 const basename=p=>p.replaceAll('\\','/').split('/').pop();
 let state,view='devices',peerId='',attachments=[],locationKey='received',currentRoot='',fileData=[],selected=new Set(),page=1,ascending=true,lastIndex=0,listNonce=0,lastTimeline='',toastTimer;
 const drafts=new Map(),filters={q:'',type:'',status:'',days:'',size:''};
-function toast(text){$('#toast').textContent=text;$('#toast').hidden=false;clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('#toast').hidden=true,6500);}
-async function attempt(fn){try{return await fn();}catch(e){toast(errorText(e));return null;}}
+function toast(text,tone='info'){const el=$('#toast');el.textContent=text;el.dataset.tone=tone;el.hidden=false;clearTimeout(toastTimer);toastTimer=setTimeout(()=>el.hidden=true,tone==='error'?8500:5500);}
+async function attempt(fn){try{return await fn();}catch(e){toast(errorText(e),'error');return null;}}
 let modalAction,modalBusy=false,refreshDevicesBusy=false;
 function modal(title,html,submit,action){$('#modal-title').textContent=title;$('#modal-body').innerHTML=html;$('#modal-submit').textContent=submit;$('#modal-error').textContent='';modalAction=action;$('#modal-submit').disabled=false;$('#modal').showModal();$('#modal-cancel').focus();}
 $('#modal-close').onclick=$('#modal-cancel').onclick=()=>{if(!modalBusy)$('#modal').close();};
@@ -24,21 +24,63 @@ function showLocalDevice(){if(!state)return;
   modal(state.name,`<p>本机连接地址</p><code class="local-address">${esc(state.addresses.map(address=>address+':'+state.port).join(' / ')||'未找到局域网地址')}</code><p>配对码</p><div id="local-pair-code" class="local-code">${esc(state.code)}</div><p>在另一台电脑上输入此配对码。</p><details><summary>设备指纹</summary><code>${esc(state.fingerprint)}</code></details><div class="local-actions"><button id="local-connect" type="button" class="button">手动连接</button><button id="local-files" type="button" class="button">文件管理</button><button id="local-settings" type="button" class="button">设置</button></div>`,'关闭',async()=>$('#modal').close());
   $('#local-connect').onclick=()=>{$('#modal').close();connectDialog();};$('#local-files').onclick=()=>{$('#modal').close();navigate('files');};$('#local-settings').onclick=()=>{$('#modal').close();navigate('settings');};
 }
-const satellite=new window.LanternSatellite($('#satellite-map'),{onPaired:peer=>selectPeer(peer.id),onUnpaired:peer=>connectDialog(peer)});
-$('#chat-back').onclick=()=>navigate('devices');$('#back-chat').onclick=()=>selectPeer(peerId);
+const satellite=new window.LanternSatellite($('#satellite-map'),{onPaired:peer=>selectPeer(peer.id),onUnpaired:peer=>connectDialog(peer),onSelf:()=>showLocalDevice()});
+$('#chat-back').onclick=()=>navigate('devices');$('#back-chat').onclick=()=>selectPeer(peerId);$('#local-info-btn').onclick=()=>showLocalDevice();
+async function triggerRefreshDevices(silentToast=false){
+  if(refreshDevicesBusy)return;
+  refreshDevicesBusy=true;
+  const button=$('#refresh-devices');
+  button.disabled=true;button.classList.add('refreshing');button.setAttribute('aria-busy','true');
+  try{
+    state=await api.refreshDevices();
+    render();
+    if(!silentToast)toast('已重新搜索设备并同步连接状态');
+  }catch(error){
+    toast(errorText(error),'error');
+  }finally{
+    refreshDevicesBusy=false;button.disabled=false;button.classList.remove('refreshing');button.removeAttribute('aria-busy');
+  }
+}
 const pauseBackground=()=>document.body.classList.toggle('window-inactive',document.hidden||!document.hasFocus());
 window.addEventListener('blur',pauseBackground);window.addEventListener('focus',pauseBackground);document.addEventListener('visibilitychange',pauseBackground);
 
 function selectPeer(id){drafts.set(peerId,{text:$('#message').value,attachments});peerId=id;const draft=drafts.get(id);$('#message').value=draft?.text||'';attachments=draft?.attachments||[];renderAttachments();lastTimeline='';navigate('chat');render();resizeComposer();}
-function render(){if(!state)return;$('#manual-connect').disabled=false;if(!refreshDevicesBusy)$('#refresh-devices').disabled=false;if($('#manual-local-code'))$('#manual-local-code').textContent=state.code;satellite.update(state);if($('#local-pair-code'))$('#local-pair-code').textContent=state.code;$('#screenshot-hint').textContent='截图 · '+state.settings.shortcut.split('+').join(' + ');
+function render(){if(!state)return;$('#manual-connect').disabled=false;$('#local-info-btn').disabled=false;if(!refreshDevicesBusy)$('#refresh-devices').disabled=false;if($('#manual-local-code'))$('#manual-local-code').textContent=state.code;satellite.update(state);if($('#local-pair-code'))$('#local-pair-code').textContent=state.code;$('#screenshot-hint').textContent='截图 · '+state.settings.shortcut.split('+').join(' + ');
+  const footerAddr=$('#footer-address');if(footerAddr)footerAddr.textContent=state.addresses?.length?`· ${state.addresses[0]}:${state.port}`:'';
 
-  const peer=state.peers.find(p=>p.id===peerId);$('#chat-name').textContent=peer?.name||'选择一台设备';$('#chat-status').textContent=peer?(peer.online?'在线 · 加密连接':'离线 · 请确认对方已打开Lantern'):'配对后，即可开始聊天和传文件';$('#send').disabled=!peer||!peer.online;$('#attach-file').disabled=$('#attach-folder').disabled=!peer;
+  const peer=state.peers.find(p=>p.id===peerId);
+  $('#chat-name').textContent=peer?.name||'选择一台设备';
+  const dot=$('#chat-dot');
+  if(dot){dot.className='status-dot'+(peer?(peer.online?' is-online':peer.oneWay?' is-warning':' is-offline'):'');}
+  const peerAddr=peer?.host&&peer?.port?`${peer.host}:${peer.port}`:'';
+  $('#chat-status').textContent=peer
+    ?(peer.online?`在线 · 加密连接${peerAddr?' · '+peerAddr:''}`:peer.oneWay?`连接异常（对方可连本机，但本机无法连向对方）${peerAddr?' · '+peerAddr:''}`:`离线${peerAddr?' · 上次地址 '+peerAddr:''}`)
+    :'配对后，即可开始聊天和传文件';
+  const banner=$('#chat-banner');
+  if(banner){
+    if(peer&&(!peer.online||peer.oneWay)){
+      const reason=peer.lastError||(peer.oneWay
+        ?`检测到单向连通（目标 ${peerAddr}）：对方能连到本机，但本机无法连接对方。通常是对方 Windows 防火墙拦截了入站连接，或对方重启后端口已变更。`
+        :`对方当前离线或暂不可达${peerAddr?'（目标 '+peerAddr+'）':''}，请确认对方已打开 Lantern 且在同一局域网。`);
+      const bannerTitle=peer.oneWay?'单向连接异常：暂时无法发消息和文件':'对方暂不可达：暂时无法发送';
+      const bannerHtml=`<div class="chat-banner-main"><strong>${esc(bannerTitle)}</strong><p>${esc(reason)}</p></div><button type="button" class="button chat-banner-refresh" id="banner-refresh">刷新连接</button>`;
+      if(banner.dataset.key!==reason){banner.dataset.key=reason;banner.innerHTML=bannerHtml;$('#banner-refresh').onclick=()=>triggerRefreshDevices();}
+      banner.classList.toggle('is-warning',!!peer.oneWay);
+      banner.hidden=false;
+    }else{
+      banner.hidden=true;banner.dataset.key='';
+    }
+  }
+  $('#send').disabled=!peer||!peer.online;$('#attach-file').disabled=$('#attach-folder').disabled=!peer;
   const events=[...state.messages.filter(m=>m.peerId===peerId).map(m=>({...m,kind:'message'})),...state.transfers.filter(t=>t.peerId===peerId).map(t=>({...t,kind:'transfer'}))].sort((a,b)=>a.time-b.time);
   const key=JSON.stringify([peerId,events]);if(lastTimeline!==key){lastTimeline=key;const nearBottom=$('#timeline').scrollHeight-$('#timeline').scrollTop-$('#timeline').clientHeight<100;
     const preservedImages=new Map([...$('#timeline').querySelectorAll('[data-image-transfer]')].map(host=>[host.dataset.imageTransfer,host]));
-    $('#timeline').innerHTML=!peer?empty('选择设备开始传输','两台设备需连接同一网络。','<button class="button primary" id="empty-connect">连接设备</button>'):!events.length?empty('暂无消息','输入文字，或选择文件发送。'):events.map(event=>event.kind==='message'?`<div class="message ${event.direction}"><div class="bubble">${esc(event.text)}</div><div class="msg-meta">${date(event.time)} · ${esc(event.status)} ${event.error?esc(errorText(event.error)):''}${event.direction==='out'&&event.status==='失败'?` <button class="link" data-message-retry="${event.id}">重发</button>`:''}</div></div>`:transferCard(event)).join('');
+    $('#timeline').innerHTML=!peer?empty('选择设备开始传输','两台设备需连接同一网络。','<button class="button primary" id="empty-connect">连接设备</button>'):!events.length?empty('暂无消息','输入文字，或选择文件发送。'):events.map(event=>event.kind==='message'?textMessageCard(event):transferCard(event)).join('');
     $('#timeline').querySelectorAll('[data-image-transfer]').forEach(host=>{const previous=preservedImages.get(host.dataset.imageTransfer);if(previous)host.replaceWith(previous);});
-    $('#empty-connect')?.addEventListener('click',()=>connectDialog());$('#timeline').querySelectorAll('[data-message-retry]').forEach(b=>b.onclick=()=>{const m=state.messages.find(m=>m.id===b.dataset.messageRetry);attempt(()=>api.message(m.peerId,m.text));});
+    $('#empty-connect')?.addEventListener('click',()=>connectDialog());
+    $('#timeline').querySelectorAll('[data-copy-message]').forEach(button=>button.onclick=()=>attempt(async()=>{await api.copyMessage(button.dataset.copyMessage);toast('消息已复制');}));
+    $('#timeline').querySelectorAll('[data-message-retry]').forEach(b=>b.onclick=()=>attempt(async()=>{const res=await api.retryMessage(b.dataset.messageRetry);await refresh();if(res?.status==='失败')toast(res.error||'重发失败','error');}));
+    $('#timeline').querySelectorAll('[data-refresh-conn]').forEach(b=>b.onclick=()=>triggerRefreshDevices());
     bindTransferActions($('#timeline'));if(nearBottom)$('#timeline').scrollTop=$('#timeline').scrollHeight;
   }
   const active=state.transfers.filter(t=>['传输中','准备中','校验中','等待接收'].includes(t.status));$('#transfer-summary').textContent=active.length?`${active.length} 项传输 · ${size(active.reduce((n,t)=>n+(t.speed||0),0))}/s`:'没有进行中的传输';
@@ -48,9 +90,24 @@ function render(){if(!state)return;$('#manual-connect').disabled=false;if(!refre
 function imageCandidate(t){return /\.(png|jpe?g|gif|webp|bmp)$/i.test(t.name);}
 function imageTransfer(t){return t.status==='已完成'&&t.path&&imageCandidate(t);}
 function imageUrl(id){return `lantern-image://transfer/${encodeURIComponent(id)}`;}
+function failureBanner(reason,retryAttr,retryId){
+  const text=reason?errorText(reason):'发送失败，未知原因。请刷新连接后重试。';
+  return `<div class="error-banner" role="alert"><div class="error-banner-text"><strong>发送失败</strong><span>${esc(text)}</span></div><div class="error-banner-actions">${retryAttr&&retryId?`<button type="button" class="link" ${retryAttr}="${esc(retryId)}">重试</button>`:''}<button type="button" class="link" data-refresh-conn="1">刷新连接</button></div></div>`;
+}
+function textMessageCard(event){
+  const failed=event.direction==='out'&&event.status==='失败';
+  const banner=failed?failureBanner(event.error,'data-message-retry',event.id):'';
+  return `<div class="message ${event.direction}${failed?' is-failed':''}">
+    <div class="bubble">${esc(event.text)}</div>
+    ${banner}
+    <div class="msg-meta">${date(event.time)} · <span class="msg-status">${esc(event.status)}</span><button class="message-copy" data-copy-message="${esc(event.id)}" aria-label="复制消息" title="复制消息">${icon('copy')}</button></div>
+  </div>`;
+}
 function transferCard(t){
-  if(imageCandidate(t))return `<div class="message ${t.direction}"><div class="image-message"><div class="image-frame-host" data-image-transfer="${t.id}"></div><div class="image-caption"><span>${esc(basename(t.name))}</span>${t.path&&t.status==='已完成'?`<button class="link" data-open-transfer="${t.id}">定位</button>`:''}</div><div class="image-transfer-actions">${t.status==='等待接收'&&t.direction==='in'?`<button class="link" data-accept="${t.id}">接收</button><button class="link" data-cancel="${t.id}">拒绝</button>`:''}${['传输中','准备中','校验中','等待接收'].includes(t.status)?`<button class="link" data-cancel="${t.id}">取消</button>`:''}</div>${t.error?`<p class="error">${esc(errorText(t.error))}</p>`:''}</div><div class="msg-meta">${date(t.time)} · ${esc(t.status)}${t.status==='传输中'&&t.size?` · ${Math.round(t.offset/t.size*100)}%`:''}</div></div>`;
-  const percent=t.size?Math.round(t.offset/t.size*100):t.status==='已完成'?100:0;return `<div class="message ${t.direction}"><div class="transfer-card"><div class="transfer-top"><span class="file-symbol">${icon(/\.(zip|rar|7z|tar|gz)$/i.test(t.name)?'archive':'file')}</span><div><strong>${esc(t.name)}</strong><small>${size(t.size)} · ${t.direction==='in'?'接收':'发送'}</small></div></div><progress value="${percent}" max="100" aria-label="${esc(t.name)} 传输进度 ${percent}%"></progress><div class="transfer-actions"><span>${esc(t.status)}${t.status==='传输中'?` · ${percent}% · ${size(t.speed||0)}/s`:''}</span><span>${t.status==='等待接收'&&t.direction==='in'?`<button class="link" data-accept="${t.id}">接收</button><button class="link" data-cancel="${t.id}">拒绝</button>`:''}${['失败','已中断','已取消'].includes(t.status)&&t.direction==='out'?`<button class="link" data-retry="${t.id}">重试</button>`:''}${['传输中','准备中','校验中','等待接收'].includes(t.status)?`<button class="link" data-cancel="${t.id}">取消</button>`:''}${t.status==='已完成'&&t.path?`<button class="link" data-open-transfer="${t.id}">显示文件</button>`:''}</span></div>${t.error?`<p class="error">${esc(errorText(t.error))}</p>`:''}</div><div class="msg-meta">${date(t.time)}</div></div>`;}
+  const failed=['失败','已中断'].includes(t.status);
+  const canRetry=['失败','已中断','已取消'].includes(t.status)&&t.direction==='out';
+  if(imageCandidate(t))return `<div class="message ${t.direction}${failed?' is-failed':''}"><div class="image-message"><div class="image-frame-host" data-image-transfer="${t.id}"></div><div class="image-caption"><span>${esc(basename(t.name))}</span>${t.path&&t.status==='已完成'?`<button class="link" data-open-transfer="${t.id}">定位</button>`:''}</div><div class="image-transfer-actions">${t.status==='等待接收'&&t.direction==='in'?`<button class="link" data-accept="${t.id}">接收</button><button class="link" data-cancel="${t.id}">拒绝</button>`:''}${['传输中','准备中','校验中','等待接收'].includes(t.status)?`<button class="link" data-cancel="${t.id}">取消</button>`:''}</div>${failed||t.error?failureBanner(t.error,canRetry?'data-retry':'',t.id):''}</div><div class="msg-meta">${date(t.time)} · ${esc(t.status)}${t.status==='传输中'&&t.size?` · ${Math.round(t.offset/t.size*100)}%`:''}</div></div>`;
+  const percent=t.size?Math.round(t.offset/t.size*100):t.status==='已完成'?100:0;return `<div class="message ${t.direction}${failed?' is-failed':''}"><div class="transfer-card"><div class="transfer-top"><span class="file-symbol">${icon(/\.(zip|rar|7z|tar|gz)$/i.test(t.name)?'archive':'file')}</span><div><strong>${esc(t.name)}</strong><small>${size(t.size)} · ${t.direction==='in'?'接收':'发送'}</small></div></div><progress value="${percent}" max="100" aria-label="${esc(t.name)} 传输进度 ${percent}%"></progress><div class="transfer-actions"><span>${esc(t.status)}${t.status==='传输中'?` · ${percent}% · ${size(t.speed||0)}/s`:''}</span><span>${t.status==='等待接收'&&t.direction==='in'?`<button class="link" data-accept="${t.id}">接收</button><button class="link" data-cancel="${t.id}">拒绝</button>`:''}${canRetry&&!failed?`<button class="link" data-retry="${t.id}">重试</button>`:''}${['传输中','准备中','校验中','等待接收'].includes(t.status)?`<button class="link" data-cancel="${t.id}">取消</button>`:''}${t.status==='已完成'&&t.path?`<button class="link" data-open-transfer="${t.id}">显示文件</button>`:''}</span></div>${failed||t.error?failureBanner(t.error,canRetry?'data-retry':'',t.id):''}</div><div class="msg-meta">${date(t.time)}</div></div>`;}
 function bindTransferActions(root){
   root.querySelectorAll('[data-image-transfer]').forEach(host=>{const transfer=state.transfers.find(t=>t.id===host.dataset.imageTransfer);if(transfer)window.LanternControls.image(host,{transfer,onPreview:id=>openImageViewer(id),onRetry:id=>attempt(()=>api.retry(id))});});
 for(const [attribute,fn] of [['retry',id=>api.retry(id)],['cancel',id=>api.cancel(id)],['accept',id=>api.accept(id,true)],['open-transfer',id=>api.fileAction('reveal',[state.transfers.find(t=>t.id===id).path])]])root.querySelectorAll(`[data-${attribute}]`).forEach(b=>b.onclick=()=>attempt(fn.bind(null,b.getAttribute('data-'+attribute))));}
@@ -71,7 +128,7 @@ function connectDialog(prefill){if(!state)return;let inspected;
     if(!$('#pair-verified').checked)throw Error('请先核对设备证书指纹');if(!/^\d{6}$/.test($('#pair-code').value))throw Error('请输入六位配对码');const id=await api.pair({host,port,fingerprint:inspected.fingerprint,code:$('#pair-code').value});$('#modal').close();await refresh();selectPeer(id);toast('配对成功，可以开始传输');
   });$('#manual-local-info').onclick=()=>{$('#modal').close();showLocalDevice();};}
 $('#manual-connect').onclick=()=>connectDialog();
-$('#refresh-devices').onclick=async()=>{if(refreshDevicesBusy)return;refreshDevicesBusy=true;const button=$('#refresh-devices');button.disabled=true;button.classList.add('refreshing');button.setAttribute('aria-busy','true');try{state=await api.refreshDevices();render();toast('已重新搜索设备');}catch(error){toast(errorText(error));}finally{refreshDevicesBusy=false;button.disabled=false;button.classList.remove('refreshing');button.removeAttribute('aria-busy');}};
+$('#refresh-devices').onclick=()=>triggerRefreshDevices();
 $('#screenshot').onclick=()=>attempt(()=>api.capture());
 let screenshotHintTimer;
 const screenshotAnchor=$('#screenshot').closest('.tooltip-anchor');
@@ -110,10 +167,65 @@ $('#message').addEventListener('input',resizeComposer);
 let composerWidth=0;
 const composerResize=new ResizeObserver(entries=>{const width=entries[0].contentRect.width;if(width&&width!==composerWidth){composerWidth=width;resizeComposer();}});
 composerResize.observe($('.composer'));
-const composer=$('.composer');composer.addEventListener('dragover',e=>{e.preventDefault();composer.classList.add('drag-over');});composer.addEventListener('dragleave',()=>composer.classList.remove('drag-over'));composer.addEventListener('drop',e=>{e.preventDefault();composer.classList.remove('drag-over');if(!peerId)return toast('请先选择已配对设备');for(const f of e.dataTransfer.files){const p=api.filePath(f);if(p)attachments.push({path:p,name:f.name});}renderAttachments();});
+const composer=$('.composer'),dropOverlay=$('#drop-overlay');
+let dragDepth=0;
+const isFileDrag=e=>Array.from(e.dataTransfer?.types||[]).includes('Files');
+function showDropOverlay(){
+  const peer=state?.peers?.find(p=>p.id===peerId);
+  if(peer){
+    dropOverlay.classList.remove('is-blocked');
+    $('#drop-overlay-title').textContent=`松手添加到待发送列表`;
+    $('#drop-overlay-desc').textContent=view==='chat'?`将发送给 ${peer.name}`:`松手后将自动切回与 ${peer.name} 的聊天窗口`;
+  }else{
+    dropOverlay.classList.add('is-blocked');
+    $('#drop-overlay-title').textContent='请先选择一台已配对设备';
+    $('#drop-overlay-desc').textContent='在首页点击已配对设备进入聊天后，即可拖入窗口任意位置发送文件';
+  }
+  dropOverlay.hidden=false;
+  composer.classList.add('drag-over');
+}
+function hideDropOverlay(){
+  dragDepth=0;
+  dropOverlay.hidden=true;
+  composer.classList.remove('drag-over');
+}
+window.addEventListener('dragenter',e=>{
+  if(!isFileDrag(e))return;
+  e.preventDefault();
+  dragDepth++;
+  showDropOverlay();
+});
+window.addEventListener('dragover',e=>{
+  if(!isFileDrag(e))return;
+  e.preventDefault();
+  if(e.dataTransfer)e.dataTransfer.dropEffect=peerId?'copy':'none';
+  if(dropOverlay.hidden)showDropOverlay();
+});
+window.addEventListener('dragleave',e=>{
+  if(!isFileDrag(e))return;
+  dragDepth=Math.max(0,dragDepth-1);
+  if(dragDepth===0||!e.relatedTarget)hideDropOverlay();
+});
+window.addEventListener('drop',e=>{
+  if(!isFileDrag(e))return;
+  e.preventDefault();
+  hideDropOverlay();
+  if(!peerId)return toast('请先选择一台已配对设备再拖入文件','error');
+  let added=0;
+  for(const f of e.dataTransfer.files){
+    const p=api.filePath(f);
+    if(p&&!attachments.some(a=>a.path===p)){attachments.push({path:p,name:f.name});added++;}
+  }
+  if(added){
+    renderAttachments();
+    if(view!=='chat')navigate('chat');
+    $('#message').focus();
+  }
+});
+window.addEventListener('blur',hideDropOverlay);
 $('#message').addEventListener('paste',async e=>{if([...e.clipboardData.items].some(i=>i.type.startsWith('image/'))){e.preventDefault();await attempt(async()=>{const image=await api.pasteImage();if(image){attachments.push(image);renderAttachments();}});}});
 $('#message').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();$('#send').click();}});
-$('#send').onclick=async()=>{if($('#send').disabled)return;$('#send').disabled=true;const target=peerId,text=$('#message').value,files=[...attachments];try{if(text.trim())await api.message(target,text);if(files.length)await api.send(target,files.map(f=>f.path));$('#message').value='';resizeComposer();attachments=[];renderAttachments();await refresh();}catch(e){toast(errorText(e));}finally{$('#send').disabled=false;}};
+$('#send').onclick=async()=>{if($('#send').disabled)return;$('#send').disabled=true;const target=peerId,text=$('#message').value,files=[...attachments];try{let sentMsg=null;if(text.trim())sentMsg=await api.message(target,text);if(files.length)await api.send(target,files.map(f=>f.path));$('#message').value='';resizeComposer();attachments=[];renderAttachments();await refresh();if(sentMsg?.status==='失败')toast(sentMsg.error||'消息发送失败','error');}catch(e){toast(errorText(e),'error');}finally{$('#send').disabled=false;}};
 
 function historyFiles(){return state.transfers.filter(t=>locationKey==='sent'?t.direction==='out':t.direction==='in').map(t=>({...t,key:t.id,modified:t.time,source:state.peers.find(p=>p.id===t.peerId)?.name||'已解除配对设备'}));}
 async function loadFiles(){const nonce=++listNonce;selected.clear();page=1;renderLocations();$('#file-empty').hidden=false;$('#file-empty').innerHTML=empty('正在读取文件','请稍候…');try{const data=currentRoot?await api.list(currentRoot):historyFiles();if(nonce!==listNonce)return;fileData=data.map(f=>({...f,key:f.key||f.path}));renderTable();}catch(e){if(nonce!==listNonce)return;fileData=[];$('#file-rows').innerHTML='';$('#file-empty').hidden=false;$('#file-empty').innerHTML=empty('无法读取目录',errorText(e),'<button id="retry-list" class="button">重试</button>');$('#retry-list').onclick=loadFiles;}}
@@ -144,7 +256,7 @@ document.querySelectorAll('[data-bulk]').forEach(b=>b.onclick=()=>{const chosen=
   if(['trash','move'].includes(action))confirmAction(action==='trash'?'移入回收站':'移动文件',`将所选 ${paths.length} 项${action==='trash'?'移入系统回收站，可通过回收站恢复。':'移动到你接下来选择的目录，原位置将不再保留。'}`,action==='trash'?'移入回收站':'选择目标目录',run);else attempt(run);
 });
 function updateConnectionDetails(){$('#pairing-code').textContent=state.code;$('#settings-address').textContent=state.addresses.map(a=>`${a}:${state.port}`).join(' / ')||'未找到局域网地址';}
-function settingsView(){updateConnectionDetails();$('#device-name').value=state.name;$('#shortcut').value=state.settings.shortcut;$('#auto-receive').checked=state.settings.autoReceive;window.LanternControls?.sync($('#auto-receive'));$('#download-dir').textContent=state.settings.downloadDir;$('#fingerprint').textContent=state.fingerprint;$('#settings-error').textContent=state.shortcutError?errorText(state.shortcutError):'';$('#trusted').innerHTML=state.peers.length?state.peers.map(p=>`<div class="trusted-item"><span class="trusted-device">${icon('monitor')}<span>${esc(p.name)}<small>${esc(p.host)}:${p.port}</small></span></span><span class="trusted-state">${p.online?'在线':'离线'}</span><button class="button danger" data-forget="${p.id}">解除配对</button></div>`).join(''):'<p>尚未配对任何设备。</p>';$('#trusted').querySelectorAll('button').forEach(b=>b.onclick=()=>confirmAction('解除配对','此设备将无法继续发送消息和文件。重新连接需要再次配对。','解除配对',async()=>{await api.forget(b.dataset.forget);await refresh();settingsView();}));}
+function settingsView(){updateConnectionDetails();$('#device-name').value=state.name;$('#shortcut').value=state.settings.shortcut;$('#auto-receive').checked=state.settings.autoReceive;window.LanternControls?.sync($('#auto-receive'));$('#download-dir').textContent=state.settings.downloadDir;$('#fingerprint').textContent=state.fingerprint;$('#settings-error').textContent=state.shortcutError?errorText(state.shortcutError):'';$('#trusted').innerHTML=state.peers.length?state.peers.map(p=>`<div class="trusted-item"><span class="trusted-device">${icon('monitor')}<span>${esc(p.name)}<small>${esc(p.host)}:${p.port}</small>${!p.online&&p.lastError?`<small class="trusted-error">${esc(errorText(p.lastError))}</small>`:''}</span></span><span class="trusted-state ${p.online?'is-online':p.oneWay?'is-warning':'is-offline'}">${p.online?'在线':p.oneWay?'单向异常':'离线'}</span><button class="button danger" data-forget="${p.id}">解除配对</button></div>`).join(''):'<p>尚未配对任何设备。</p>';$('#trusted').querySelectorAll('button').forEach(b=>b.onclick=()=>confirmAction('解除配对','此设备将无法继续发送消息和文件。重新连接需要再次配对。','解除配对',async()=>{await api.forget(b.dataset.forget);await refresh();settingsView();}));}
 const settingsScroller=$('#settings'),settingsAnchors=[...document.querySelectorAll('[data-settings-anchor]')];
 function updateSettingsAnchor(){
   if(view!=='settings')return;

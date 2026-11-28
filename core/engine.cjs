@@ -9,20 +9,25 @@ const {DiscoveryDirectory} = require('./discovery.cjs');
 const {pipeline} = require('node:stream/promises');
 const {Transform} = require('node:stream');
 const {safeRelative, uniquePath, walk, finalizeReceived} = require('./files.cjs');
-const {userMessage}=require('./errors.cjs');
+const {userMessage,describeSendError}=require('./errors.cjs');
 const uuid = () => crypto.randomUUID();
 const validId = id => typeof id === 'string' && /^[a-f0-9-]{36}$/i.test(id);
+const RETRYABLE_NET_CODES = new Set(['ETIMEDOUT','ECONNREFUSED','EHOSTUNREACH','ENETUNREACH']);
+function isRetryableNetworkError(err){
+  const msg = String(err?.message || '');
+  return RETRYABLE_NET_CODES.has(err?.code) || /连接超时|ETIMEDOUT|ECONNREFUSED|EHOSTUNREACH/i.test(msg);
+}
 async function hashFile(file) { const hash = crypto.createHash('sha256'); for await(const chunk of fs.createReadStream(file)) hash.update(chunk); return hash.digest('hex'); }
 async function body(req, max = 1024 * 1024) {
   const chunks = []; let size = 0;
   for await(const chunk of req) { size += chunk.length; if(size > max) throw Error('请求过大'); chunks.push(chunk); }
   return Buffer.concat(chunks);
 }
-function request(peer, route, data, method = 'POST', raw = false) {
+function request(peer, route, data, method = 'POST', raw = false, selfPort = 0) {
   return new Promise((resolve, reject) => {
     const payload = data === undefined ? null : raw ? data : Buffer.from(JSON.stringify(data));
     const req = https.request({hostname:peer.host, port:peer.port, path:route, method, agent:false, rejectUnauthorized:false,
-      headers:{'content-type':raw?'application/octet-stream':'application/json', ...(payload?{'content-length':payload.length}:{}), ...(peer.token?{'authorization':`Bearer ${peer.token}`}:{})}}, async res => {
+      headers:{'content-type':raw?'application/octet-stream':'application/json', ...(payload?{'content-length':payload.length}:{}), ...(peer.token?{'authorization':`Bearer ${peer.token}`}:{}), ...(selfPort?{'x-lantern-port':String(selfPort)}:{})}}, async res => {
       try {
         const fingerprint = res.socket.getPeerCertificate().fingerprint256;
         if(peer.fingerprint && fingerprint !== peer.fingerprint) { res.destroy(); throw Error('设备证书发生变化，请重新配对'); }
@@ -76,8 +81,47 @@ class Engine extends EventEmitter {
     this.presenceTimer=setInterval(()=>this.presence(),5000);this.presenceTimer.unref(); this.presence(); return this;
   }
   publicInfo(){return {id:this.state.id,name:this.state.name,port:this.port,v:1};}
-  snapshot(){return {...this.state,messages:this.state.messages.map(item=>({...item,error:item.error?userMessage(item.error):''})),transfers:this.state.transfers.map(item=>({...item,error:item.error?userMessage(item.error):''})),peers:this.state.peers.map(({token,...p})=>p),discovered:this.directory?this.directory.snapshot(this.state.peers):[],port:this.port,code:this.code,codeExpires:this.codeExpires,fingerprint:this.fingerprint,addresses:[...new Set(Object.values(os.networkInterfaces()).flat().filter(a=>a.family==='IPv4'&&!a.internal).map(a=>a.address))]};}
-  presence(){if(this.presenceTask)return this.presenceTask;this.presenceTask=Promise.allSettled(this.state.peers.map(async peer=>{const found=[...this.discovered.values()].find(candidate=>candidate.id===peer.id&&candidate.fingerprint===peer.fingerprint);if(found){peer.host=found.host;peer.port=found.port;}try{const info=await request({...peer,timeoutMs:2500},'/ping',undefined,'GET');if(info.id!==peer.id)throw Error('身份不匹配');peer.online=true;}catch{peer.online=false;}})).finally(()=>{this.presenceTask=null;});return this.presenceTask;}
+  snapshot(){return {...this.state,messages:this.state.messages.map(item=>({...item,error:item.error?userMessage(item.error):''})),transfers:this.state.transfers.map(item=>({...item,error:item.error?userMessage(item.error):''})),peers:this.state.peers.map(({token,...p})=>({...p,lastError:p.lastError?userMessage(p.lastError):''})),discovered:this.directory?this.directory.snapshot(this.state.peers):[],port:this.port,code:this.code,codeExpires:this.codeExpires,fingerprint:this.fingerprint,addresses:[...new Set(Object.values(os.networkInterfaces()).flat().filter(a=>a.family==='IPv4'&&!a.internal).map(a=>a.address))]};}
+  async checkPeer(peer){
+    const found=[...this.discovered.values()].find(candidate=>candidate.id===peer.id&&candidate.fingerprint===peer.fingerprint);
+    if(found){peer.host=found.host;peer.port=found.port;}
+    try{
+      const info=await request({...peer,timeoutMs:2500},'/ping',undefined,'GET',false,this.port);
+      if(info.id!==peer.id)throw Error('身份不匹配');
+      peer.online=true;peer.oneWay=false;peer.lastError='';
+    }catch(e){
+      peer.online=false;
+      peer.lastError=describeSendError(e,peer);
+      peer.oneWay=!!(peer.lastInboundAt&&Date.now()-peer.lastInboundAt<25000);
+    }
+  }
+  presence(){if(this.presenceTask)return this.presenceTask;this.presenceTask=Promise.allSettled(this.state.peers.map(peer=>this.checkPeer(peer))).finally(()=>{this.presenceTask=null;});return this.presenceTask;}
+  async requestPeer(peer,route,data,method='POST',raw=false){
+    try{
+      const res=await request(peer,route,data,method,raw,this.port);
+      peer.online=true;peer.oneWay=false;peer.lastError='';
+      return res;
+    }catch(firstError){
+      if(isRetryableNetworkError(firstError)){
+        const found=[...this.discovered.values()].find(candidate=>candidate.id===peer.id&&candidate.fingerprint===peer.fingerprint&&(candidate.host!==peer.host||candidate.port!==peer.port));
+        if(found){
+          peer.host=found.host;peer.port=found.port;
+          try{
+            const retryRes=await request(peer,route,data,method,raw,this.port);
+            peer.online=true;peer.oneWay=false;peer.lastError='';
+            return retryRes;
+          }catch(secondError){
+            peer.online=false;peer.lastError=describeSendError(secondError,peer);
+            peer.oneWay=!!(peer.lastInboundAt&&Date.now()-peer.lastInboundAt<25000);
+            throw secondError;
+          }
+        }
+        peer.online=false;peer.oneWay=!!(peer.lastInboundAt&&Date.now()-peer.lastInboundAt<25000);
+      }
+      peer.lastError=describeSendError(firstError,peer);
+      throw firstError;
+    }
+  }
   refreshDevices(){if(this.refreshTask)return this.refreshTask;this.refreshTask=(async()=>{this.browser?.update();if(this.browser)await new Promise(resolve=>setTimeout(resolve,350));let deadline;try{await Promise.race([Promise.allSettled([this.directory?.refresh(),this.presence()]),new Promise(resolve=>{deadline=setTimeout(resolve,4000);})]);}finally{clearTimeout(deadline);}return this.snapshot();})().finally(()=>{this.refreshTask=null;});return this.refreshTask;}
 
   async route(req,res){
@@ -97,7 +141,13 @@ class Engine extends EventEmitter {
       }
       const auth=req.headers.authorization; const peer=this.state.peers.find(p=>auth===`Bearer ${p.token}`);
       if(!peer)return reply(401,{error:'设备未配对或已解除信任'});
-      peer.online=true;
+      peer.lastInboundAt=Date.now();
+      const announcedPort=Number(req.headers['x-lantern-port']);
+      const remoteHost=(req.socket.remoteAddress||'').replace(/^::ffff:/,'');
+      let endpointChanged=false;
+      if(Number.isInteger(announcedPort)&&announcedPort>=1&&announcedPort<=65535&&peer.port!==announcedPort){peer.port=announcedPort;endpointChanged=true;}
+      if(remoteHost&&/^\d{1,3}(?:\.\d{1,3}){3}$/.test(remoteHost)&&!peer.online&&peer.host!==remoteHost){peer.host=remoteHost;endpointChanged=true;}
+      if(!peer.online||endpointChanged)this.checkPeer(peer).catch(()=>{});
       if(req.method==='GET'&&url.pathname==='/ping')return reply(200,this.publicInfo());
       if(req.method==='POST'&&url.pathname==='/message'){
         const msg=JSON.parse((await body(req,70000)).toString());if(!validId(msg.id)||typeof msg.text!=='string'||msg.text.length>16000)throw Error('消息无效');
@@ -135,17 +185,18 @@ class Engine extends EventEmitter {
   async pair(input){const info=await request(input,'/pair',{...this.publicInfo(),fingerprint:this.fingerprint,code:input.code});
     const peer={...info,host:input.host,port:input.port,online:true};delete peer.v;this.state.peers=this.state.peers.filter(p=>p.id!==peer.id);this.state.peers.push(peer);this.save();return peer.id;}
   peer(id){const p=this.state.peers.find(p=>p.id===id);if(!p)throw Error('请先选择已配对设备');return p;}
-  async message(peerId,text){if(typeof text!=='string'||!text.trim()||text.length>16000)throw Error('消息不能为空且不能超过 16000 字');const p=this.peer(peerId),msg={id:uuid(),peerId,text,time:Date.now(),direction:'out',status:'发送中'};this.state.messages.push(msg);this.save();try{await request(p,'/message',msg);msg.status='已送达';}catch(e){msg.status='失败';msg.error=userMessage(e);this.options.logError?.(e,'message');}this.save();}
+  async message(peerId,text){if(typeof text!=='string'||!text.trim()||text.length>16000)throw Error('消息不能为空且不能超过 16000 字');const p=this.peer(peerId),msg={id:uuid(),peerId,text,time:Date.now(),direction:'out',status:'发送中',error:''};this.state.messages.push(msg);this.save();try{await this.requestPeer(p,'/message',msg);msg.status='已送达';msg.error='';}catch(e){msg.status='失败';msg.error=describeSendError(e,p);this.options.logError?.(e,'message');}this.save();return msg;}
+  async retryMessage(id){const msg=this.state.messages.find(m=>m.id===id&&m.direction==='out');if(!msg)throw Error('这条消息已不存在');const p=this.peer(msg.peerId);msg.status='发送中';msg.error='';this.save();try{await this.requestPeer(p,'/message',msg);msg.status='已送达';msg.error='';}catch(e){msg.status='失败';msg.error=describeSendError(e,p);this.options.logError?.(e,'message');}this.save();return msg;}
   async send(peerId,paths){this.peer(peerId);const items=[];for(const p of paths)items.push(...await walk(p));for(const item of items){safeRelative(item.name);const t={...item,id:uuid(),peerId,direction:'out',offset:0,time:Date.now(),status:'准备中'};this.state.transfers.push(t);this.save();this.run(t).catch(e=>this.fail(t,e));}return items.length;}
-  fail(t,e){if(t.status!=='已取消'){t.status='失败';t.error=userMessage(e);this.options.logError?.(e,'send');}this.save();}
+  fail(t,e){if(t.status!=='已取消'){const p=this.state.peers.find(peer=>peer.id===t.peerId);t.status='失败';t.error=describeSendError(e,p);this.options.logError?.(e,'send');}this.save();}
   async run(t){if(this.active.has(t.id))return;this.cancelled.delete(t.id);while(this.active.size>=3){if(this.cancelled.has(t.id))return;await new Promise(r=>setTimeout(r,150));}if(this.cancelled.has(t.id))return;this.active.set(t.id,true);
     try{const p=this.peer(t.peerId);t.status='校验中';t.error='';this.save();const stat=await fsp.stat(t.path);if(stat.size!==t.size||stat.mtimeMs!==t.modified)throw Error('源文件已变化，请重新选择发送');t.hash=await hashFile(t.path);
-      let remote=await request(p,'/offer',{id:t.id,name:t.name,size:t.size,hash:t.hash});
-      while(remote.status==='等待接收'){if(this.cancelled.has(t.id))return;t.status='等待接收';this.save();await new Promise(r=>setTimeout(r,1000));remote=await request(p,'/offer',{id:t.id,name:t.name,size:t.size,hash:t.hash});}
+      let remote=await this.requestPeer(p,'/offer',{id:t.id,name:t.name,size:t.size,hash:t.hash});
+      while(remote.status==='等待接收'){if(this.cancelled.has(t.id))return;t.status='等待接收';this.save();await new Promise(r=>setTimeout(r,1000));remote=await this.requestPeer(p,'/offer',{id:t.id,name:t.name,size:t.size,hash:t.hash});}
       if(remote.status==='已取消')throw Error('对方已拒绝或取消接收');if(remote.status==='已完成'){t.offset=t.size;t.status='已完成';this.save();return;}
       t.offset=remote.offset;t.status='传输中';const started=Date.now(),initial=t.offset;const handle=await fsp.open(t.path,'r');
       try{do{if(this.cancelled.has(t.id))return;const buffer=Buffer.alloc(Math.min(1024*1024,t.size-t.offset));const {bytesRead}=await handle.read(buffer,0,buffer.length,t.offset);if(buffer.length&&bytesRead!==buffer.length)throw Error('源文件读取失败');
-        const next=await request(p,`/chunk/${t.id}?offset=${t.offset}`,buffer,'PUT',true);if(this.cancelled.has(t.id))return;t.offset=next.offset;t.speed=(t.offset-initial)/Math.max(1,(Date.now()-started)/1000);t.status=next.status;this.save();
+        const next=await this.requestPeer(p,`/chunk/${t.id}?offset=${t.offset}`,buffer,'PUT',true);if(this.cancelled.has(t.id))return;t.offset=next.offset;t.speed=(t.offset-initial)/Math.max(1,(Date.now()-started)/1000);t.status=next.status;this.save();
       }while(t.offset<t.size);}finally{await handle.close();}
     }finally{this.active.delete(t.id);}}
   async cancel(id){const t=this.state.transfers.find(t=>t.id===id);if(!t||t.status==='已完成')return;this.cancelled.add(id);t.status='已取消';this.save();if(t.direction==='out')await request(this.peer(t.peerId),'/cancel/'+id,{}).catch(()=>{});}

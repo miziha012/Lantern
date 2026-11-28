@@ -163,3 +163,11 @@ Settings content max-width is 960px including 28px side padding; top padding 28p
 ## Left-aligned settings 0.3.12
 
 Settings content keeps the compact 960px maximum width but aligns to the workspace left with normal 28px padding (24px narrow). Remove the viewport-based minimum height on the final connection section. Anchors scroll within the natural document bounds; a short final section may stop at the page end, where the existing scrollspy marks 连接与信任 current. Do not add empty spacer height just to force an anchor to the top. This supersedes the final-section anchor spacer in 0.3.9/0.3.11.
+
+## Message copy and capture annotations 0.3.13
+
+Both sent and received text bubbles expose a Lucide copy action on pointer hover or keyboard focus. A scoped copyMessage IPC reads the recorded message by ID, writes the exact text to the clipboard, confirms the write and uses the existing readable-error/live-toast path. Do not copy button labels or timestamps as message content.
+
+The capture window keeps region selection and adds rectangular outlines, text and undo (also Ctrl+Z). Annotation tools operate inside the selected crop. Text uses Enter to commit, Shift+Enter for a new line, Escape to cancel the current text editor; Escape otherwise cancels capture. Reselecting starts a clean crop. Rectangles and text use red for contrast; committed text can be removed with undo. Editing starts with pointer default prevented so the text editor retains focus. Toolbar actions use official Lucide assets, 8px button corners and consistent inset hover.
+
+Preview canvas renders the original screenshot crop plus annotations at original screenshot resolution, mapping CSS coordinates with independent X/Y ratios. No UI toolbar, selection border or editor outline is included in the exported bitmap. Unannotated capture still uses the original main-process crop. Edited PNG payloads are restricted to capture windows, size-capped, decoded and checked against the expected native crop dimensions before clipboard writing. Clipboard contention keeps the selection open for retry.
